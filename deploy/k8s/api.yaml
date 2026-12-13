@@ -1,0 +1,119 @@
+# API tier: stateless, behind a load balancer, scaled by HPA on CPU and
+# in-flight requests. Apply after namespace.yaml and config.yaml.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: agent-api
+  namespace: agents
+spec:
+  replicas: 3
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: { maxSurge: 25%, maxUnavailable: 0 }   # zero-downtime deploys
+  selector: { matchLabels: { app: agent-api } }
+  template:
+    metadata:
+      labels: { app: agent-api }
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8000"
+        prometheus.io/path: /metrics
+    spec:
+      terminationGracePeriodSeconds: 45
+      topologySpreadConstraints:          # spread replicas across zones
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector: { matchLabels: { app: agent-api } }
+      securityContext: { runAsNonRoot: true, runAsUser: 10001 }
+      containers:
+        - name: api
+          image: ghcr.io/basilcm/agent-in-production:1.0.0
+          ports: [{ containerPort: 8000, name: http }]
+          envFrom:
+            - configMapRef: { name: agent-config }
+            - secretRef: { name: agent-secrets }
+          resources:
+            requests: { cpu: 250m, memory: 256Mi }
+            limits: { memory: 512Mi }
+          readinessProbe:
+            httpGet: { path: /readyz, port: http }
+            periodSeconds: 5
+            failureThreshold: 2
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 15
+            failureThreshold: 3
+          lifecycle:
+            preStop:                      # give the load balancer time to stop sending traffic
+              exec: { command: ["sleep", "10"] }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: agent-api
+  namespace: agents
+spec:
+  selector: { app: agent-api }
+  ports: [{ port: 80, targetPort: http, name: http }]
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: agent-api
+  namespace: agents
+  annotations:
+    nginx.ingress.kubernetes.io/load-balance: ewma          # latency-aware balancing
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "60"
+    nginx.ingress.kubernetes.io/limit-rps: "20"
+    cert-manager.io/cluster-issuer: letsencrypt
+spec:
+  ingressClassName: nginx
+  tls: [{ hosts: [agents.example.com], secretName: agents-tls }]
+  rules:
+    - host: agents.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend: { service: { name: agent-api, port: { name: http } } }
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: agent-api
+  namespace: agents
+spec:
+  scaleTargetRef: { apiVersion: apps/v1, kind: Deployment, name: agent-api }
+  minReplicas: 3
+  maxReplicas: 30
+  metrics:
+    - type: Resource
+      resource: { name: cpu, target: { type: Utilization, averageUtilization: 60 } }
+    # LLM-bound requests barely use CPU; open requests per pod is the better signal.
+    # Requires prometheus-adapter exposing agent_api_in_flight as a pods metric.
+    - type: Pods
+      pods:
+        metric: { name: agent_api_in_flight }
+        target: { type: AverageValue, averageValue: "20" }
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 0
+      policies: [{ type: Percent, value: 100, periodSeconds: 30 }]   # can double every 30 s
+    scaleDown:
+      stabilizationWindowSeconds: 300                                # wait 5 min before shrinking
+      policies: [{ type: Percent, value: 20, periodSeconds: 60 }]
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: agent-api
+  namespace: agents
+spec:
+  minAvailable: 2
+  selector: { matchLabels: { app: agent-api } }

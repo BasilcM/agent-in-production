@@ -1,0 +1,75 @@
+# Worker tier: scaled by KEDA on queue backlog (not CPU).
+# Requires KEDA: helm install keda kedacore/keda -n keda --create-namespace
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: agent-worker
+  namespace: agents
+spec:
+  replicas: 1            # KEDA owns this number after install
+  selector: { matchLabels: { app: agent-worker } }
+  template:
+    metadata:
+      labels: { app: agent-worker }
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9100"
+    spec:
+      # Long enough to finish the slowest normal task after SIGTERM.
+      terminationGracePeriodSeconds: 300
+      securityContext: { runAsNonRoot: true, runAsUser: 10001 }
+      containers:
+        - name: worker
+          image: ghcr.io/basilcm/agent-in-production:1.0.0
+          command: ["python", "-m", "worker.main"]
+          envFrom:
+            - configMapRef: { name: agent-config }
+            - secretRef: { name: agent-secrets }
+          env:
+            - { name: WORKER_CONCURRENCY, value: "8" }
+          ports: [{ containerPort: 9100, name: metrics }]
+          resources:
+            requests: { cpu: 200m, memory: 256Mi }
+            limits: { memory: 768Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+---
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: agent-worker
+  namespace: agents
+spec:
+  scaleTargetRef: { name: agent-worker }
+  minReplicaCount: 1        # 0 is fine for batch jobs; keep 1 warm for latency
+  maxReplicaCount: 50       # also cap by your LLM provider's rate limit (see article 5)
+  pollingInterval: 10
+  cooldownPeriod: 300
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleDown:
+          stabilizationWindowSeconds: 300
+          policies: [{ type: Percent, value: 25, periodSeconds: 60 }]
+  triggers:
+    - type: redis-streams
+      metadata:
+        address: redis.agents.svc.cluster.local:6379
+        stream: agent:tasks
+        consumerGroup: workers
+        lagCount: "16"            # target: 16 waiting tasks per worker = 2x its concurrency
+        activationLagCount: "1"
+      authenticationRef: { name: redis-auth }
+---
+apiVersion: keda.sh/v1alpha1
+kind: TriggerAuthentication
+metadata:
+  name: redis-auth
+  namespace: agents
+spec:
+  secretTargetRef:
+    - parameter: password
+      name: agent-secrets
+      key: REDIS_PASSWORD
